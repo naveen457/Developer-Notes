@@ -25,6 +25,15 @@ System design and troubleshooting notes covering:
 - Redirects, propagation, CDNs, load balancing, and failover
 - Email DNS records, monitoring, redundancy, and disaster recovery
 
+### [Docker & Docker Desktop Notes](docker_desktop.md)
+
+A scenario-driven practical guide covering:
+
+- Images, containers, Dockerfiles, and the container lifecycle
+- Volumes, networking, and Docker Compose
+- Environment configuration, health checks, and debugging
+- Multi-stage builds, security, registries, Buildx, and advanced workflows
+
 ## How to use this repository
 
 Use the Git and GitHub notes as a command-oriented handbook, and the DNS
