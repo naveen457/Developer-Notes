@@ -30,9 +30,13 @@ System design and troubleshooting notes covering:
 A scenario-driven practical guide covering:
 
 - Images, containers, Dockerfiles, and the container lifecycle
-- Volumes, networking, and Docker Compose
-- Environment configuration, health checks, and debugging
-- Multi-stage builds, security, registries, Buildx, and advanced workflows
+- Docker Engine architecture: CLI, API, dockerd, containerd, shims, runc, and the kernel
+- Image layers, copy-on-write, content addressing, cache invalidation, and layer sharing
+- Registry push/pull internals, OCI manifests, digests, and multi-platform images
+- OverlayFS, containerd snapshotters, volumes, bind mounts, and storage lifecycle
+- Linux namespaces, cgroups, networking internals, DNS, NAT, and port publishing
+- BuildKit, LLB, external cache, multi-stage builds, and build secrets
+- Security boundaries, daemon configuration, Compose, Swarm, Kubernetes, and production operations
 
 ## How to use this repository
 

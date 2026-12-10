@@ -25,6 +25,23 @@
 15. [Advanced Docker topics](#15-advanced-docker-topics)
 16. [Troubleshooting checklist](#16-troubleshooting-checklist)
 17. [Quick revision](#17-quick-revision)
+18. [Docker Engine architecture: what happens after docker run](#18-docker-engine-architecture-what-happens-after-docker-run)
+19. [Docker Desktop architecture on Windows and macOS](#19-docker-desktop-architecture-on-windows-and-macos)
+20. [How containers actually work inside the Linux kernel](#20-how-containers-actually-work-inside-the-linux-kernel)
+21. [Image internals: layers, metadata, digests, and sharing](#21-image-internals-layers-metadata-digests-and-sharing)
+22. [Build cache: why Docker rebuilds or reuses a layer](#22-build-cache-why-docker-rebuilds-or-reuses-a-layer)
+23. [How pushing and pulling images really works](#23-how-pushing-and-pulling-images-really-works)
+24. [Registries, manifests, tags, digests, and multi-platform images](#24-registries-manifests-tags-digests-and-multi-platform-images)
+25. [Storage internals: OverlayFS, snapshots, and volumes](#25-storage-internals-overlayfs-snapshots-and-volumes)
+26. [Networking internals: bridge, veth, NAT, DNS, and ports](#26-networking-internals-bridge-veth-nat-dns-and-ports)
+27. [BuildKit internals and advanced build features](#27-buildkit-internals-and-advanced-build-features)
+28. [Container security and isolation boundaries](#28-container-security-and-isolation-boundaries)
+29. [Docker daemon configuration, contexts, and remote engines](#29-docker-daemon-configuration-contexts-and-remote-engines)
+30. [Compose, Swarm, Kubernetes, and orchestration](#30-compose-swarm-kubernetes-and-orchestration)
+31. [Production lifecycle: CI/CD, observability, and operations](#31-production-lifecycle-cicd-observability-and-operations)
+32. [Docker internals lab: inspect the Task Manager stack](#32-docker-internals-lab-inspect-the-task-manager-stack)
+33. [Architecture decision guide and final mental model](#33-architecture-decision-guide-and-final-mental-model)
+34. [Official references](#34-official-references)
 
 ---
 
@@ -972,3 +989,1751 @@ Task Manager source code
 9. Push a versioned image to a registry.
 10. Practise Buildx, profiles, resource limits, and cleanup.
 
+
+
+---
+
+# 18. Docker Engine architecture: what happens after docker run
+
+Until now, we have used Docker commands as if Docker were one program. Internally, Docker is a collection of components that communicate with each other.
+
+The important distinction is:
+
+- The Docker CLI is a client.
+- Docker Engine exposes an API and manages resources.
+- containerd manages container lifecycle and image-related operations.
+- runc creates and starts the actual container process using Linux kernel features.
+- The Linux kernel provides process isolation, resource controls, filesystems, and networking.
+
+## 18.1 High-level architecture
+
+~~~mermaid
+flowchart TD
+    U["Developer / terminal"] --> CLI["Docker CLI"]
+    CLI -->|"Docker Engine REST API"| D["dockerd: Docker daemon"]
+    D -->|"container lifecycle request"| C["containerd"]
+    C --> SHIM["containerd-shim"]
+    SHIM --> R["runc / OCI runtime"]
+    R --> K["Linux kernel"]
+    K --> P["Container processes"]
+    D --> IMG["Image and network management"]
+    C --> SNAP["Image content and snapshots"]
+    D --> VOL["Volumes and networks"]
+    REG["Container registry"] <--> D
+    CLI -. "docker build" .-> BK["BuildKit builder"]
+    BK --> IMG
+~~~
+
+This is a conceptual view. Exact process boundaries and implementation details vary by Docker Engine version, platform, and configured image store.
+
+## 18.2 Docker CLI
+
+When we run:
+
+~~~bash
+docker run -d --name task-api -p 3000:3000 task-manager-api:1.0
+~~~
+
+The CLI does not directly create a Linux process. It:
+
+1. Parses the command and its flags.
+2. Selects the Docker context / endpoint.
+3. Sends an HTTP request to the Docker Engine API.
+4. Displays the result returned by the daemon.
+
+The API can be accessed through a local Unix socket, a Windows named pipe, or a configured remote endpoint.
+
+This client-server separation is why a Docker CLI can control a Docker daemon running on another machine.
+
+## 18.3 Docker daemon: dockerd
+
+The Docker daemon is commonly called dockerd.
+
+It is responsible for Docker Engine management, including:
+
+- Creating and managing containers.
+- Managing networks and volumes.
+- Managing images and registry interactions.
+- Handling Docker API requests.
+- Coordinating container lifecycle operations through lower-level components.
+
+The daemon is long-running. If the daemon is unavailable, ordinary Docker CLI commands cannot manage that Engine.
+
+Check daemon information:
+
+~~~bash
+docker info
+docker version
+~~~
+
+The client and server versions are shown separately by docker version.
+
+## 18.4 containerd
+
+containerd is a lower-level container runtime service used by Docker Engine.
+
+It handles core container lifecycle and image-related responsibilities, including:
+
+- Image content management.
+- Snapshot management through a snapshotter.
+- Container creation and task lifecycle.
+- Coordinating runtime shims.
+
+Do not confuse containerd with Docker Desktop or dockerd. They are different components with different responsibilities.
+
+## 18.5 containerd shim
+
+A shim sits between containerd and the container runtime process.
+
+It helps manage the container task lifecycle and keeps the runtime management process separated from the container process.
+
+A useful reason for this separation is that containerd can manage many container tasks without needing to remain the direct parent of every application process.
+
+## 18.6 runc and the OCI runtime
+
+runc is a commonly used low-level OCI runtime.
+
+It receives an OCI runtime bundle containing configuration and a root filesystem, then asks the Linux kernel to create the isolated process environment.
+
+At a high level, it:
+
+1. Reads the runtime configuration.
+2. Sets up namespaces and cgroups.
+3. Configures mounts and process credentials.
+4. Applies capabilities and security settings.
+5. Starts the configured process.
+6. Exits after the container process has been started.
+
+The OCI Runtime Specification defines the standard configuration and lifecycle interface. runc is an implementation of that specification.
+
+## 18.7 What happens in order when we run a container?
+
+For the Task Manager API:
+
+1. The CLI sends a container-create request to dockerd.
+2. dockerd checks whether the requested image is available locally.
+3. If required, the image is pulled from a registry.
+4. Docker prepares the container filesystem and writable layer / snapshot.
+5. Docker configures networking, mounts, environment, and resource limits.
+6. dockerd asks containerd to create the container task.
+7. containerd invokes the configured runtime through a shim.
+8. runc configures the Linux process isolation and starts the application.
+9. The application becomes the container's main process.
+10. Docker reports the container state and exposes logs and lifecycle controls.
+
+The exact ordering of setup operations can differ, but this is the right mental model.
+
+## 18.8 What happens when the process exits?
+
+The container's main process exits.
+
+- The runtime reports the task exit.
+- containerd records the task state and exit status.
+- Docker exposes the stopped state through the Engine API.
+- The container metadata and writable layer remain until the container is removed.
+- A restart policy may ask Docker to start it again, subject to that policy.
+
+A stopped container is not automatically deleted.
+
+---
+
+# 19. Docker Desktop architecture on Windows and macOS
+
+Docker Desktop is not simply a terminal with a graphical interface. It provides a managed Linux environment for running Linux containers on non-Linux desktop operating systems.
+
+## 19.1 Why does Windows need a Linux environment?
+
+Most Docker images developers use are Linux images. Linux containers rely on Linux kernel features such as namespaces, cgroups, and Linux filesystem behavior.
+
+Windows does not provide the Linux kernel required to run ordinary Linux containers directly.
+
+Docker Desktop therefore uses a lightweight Linux environment.
+
+On Windows, this commonly uses the WSL 2 backend. On macOS, Docker Desktop uses a lightweight Linux virtual machine.
+
+## 19.2 Windows + WSL 2 mental model
+
+~~~mermaid
+flowchart TD
+    W["Windows host"] --> T["Terminal / Docker Desktop UI"]
+    T --> CLI["Docker CLI"]
+    CLI --> SOCK["Docker API endpoint"]
+    SOCK --> LINUX["Docker-managed Linux environment"]
+    LINUX --> D["dockerd / containerd"]
+    D --> R["runc"]
+    R --> K["Linux kernel"]
+    K --> C["Linux containers"]
+    W <--> FS["File sharing / bind mount integration"]
+~~~
+
+The important point: Linux containers use the Linux kernel inside the managed Linux environment, not the Windows kernel.
+
+## 19.3 Is every container a virtual machine?
+
+No.
+
+- Docker Desktop may use a lightweight Linux VM to provide a Linux kernel.
+- Containers running inside that Linux environment are isolated processes.
+- Docker does not normally create a separate full VM for every container.
+
+This is why containers are generally faster to create and more lightweight than full virtual machines.
+
+## 19.4 Windows containers vs Linux containers
+
+These are different container types.
+
+| Linux containers | Windows containers |
+|---|---|
+| Use a Linux kernel | Use a Windows kernel |
+| Common for Node, Python, Java, Nginx, PostgreSQL | Used for Windows-specific applications and Windows Server workloads |
+| Run inside Docker Desktop's Linux environment on Windows | Require compatible Windows container support |
+| Linux filesystem and process semantics | Windows filesystem and process semantics |
+
+A Linux image cannot simply be run as a Windows container, or vice versa.
+
+## 19.5 File sharing and performance
+
+With Docker Desktop, bind mounts cross the boundary between the native host filesystem and the Linux environment.
+
+Docker Desktop provides integration to make this work, but file-heavy workloads can behave differently from native Linux filesystem access.
+
+For WSL 2 development, keeping source code inside the Linux filesystem can improve performance for many workloads compared with repeatedly accessing files through a mounted Windows path.
+
+---
+
+# 20. How containers actually work inside the Linux kernel
+
+A container is not a miniature operating system. It is one or more ordinary Linux processes running with isolated views and resource controls.
+
+The kernel provides the isolation.
+
+Two major mechanisms are:
+
+1. Namespaces: control what a process can see.
+2. Cgroups: control and account for resource usage.
+
+## 20.1 Namespaces: isolation of views
+
+| Namespace | What it isolates | Example |
+|---|---|---|
+| PID | Process IDs and process visibility | Container has its own process tree |
+| NET | Network interfaces, routes, ports | Container has its own network stack |
+| MNT | Mount points and filesystem view | Container sees its own root filesystem |
+| UTS | Hostname and domain name | Container can have its own hostname |
+| IPC | Inter-process communication objects | Isolates IPC resources |
+| USER | User and group ID mappings | Container root can map to an unprivileged host ID |
+| CGROUP | Cgroup hierarchy view | Isolates the visible cgroup hierarchy |
+
+Namespaces do not create a new kernel. Processes still use the host's Linux kernel.
+
+## 20.2 PID namespace example
+
+On the host, the Node process may have PID 23145.
+
+Inside its PID namespace, the same process may appear as PID 1.
+
+~~~text
+Host process view:
+PID 23145  node app.js
+
+Container process view:
+PID 1      node app.js
+~~~
+
+The process has different visible PID numbers depending on the namespace.
+
+PID 1 has special responsibilities. It must handle signals and reap child processes. Applications that spawn subprocesses may need a small init process such as tini.
+
+## 20.3 Cgroups: resource control
+
+Control groups organize processes and allow the kernel to account for and limit resources.
+
+Docker can configure cgroups for:
+
+- Memory.
+- CPU time and scheduling.
+- Block I/O.
+- Process count.
+- Other supported resources.
+
+Example:
+
+~~~bash
+docker run -d \
+  --name api-limited \
+  --memory=512m \
+  --cpus=1.5 \
+  --pids-limit=200 \
+  task-manager-api:1.0
+~~~
+
+The process still runs on the host kernel, but the kernel enforces the configured limits.
+
+Check the container's runtime configuration:
+
+~~~bash
+docker inspect api-limited
+docker stats api-limited
+~~~
+
+## 20.4 Container vs virtual machine
+
+| Container | Virtual machine |
+|---|---|
+| Shares the host kernel | Runs a guest OS kernel |
+| Isolated processes | Virtualized hardware and OS |
+| Usually starts quickly | Usually takes longer to boot |
+| Uses namespaces and cgroups | Uses a hypervisor / virtual hardware |
+| Shares kernel vulnerabilities with other workloads unless additional isolation is used | Has a stronger OS boundary, though not an absolute security guarantee |
+
+Containers are process isolation, not a replacement for every security boundary a VM provides.
+
+## 20.5 Container process lifecycle
+
+~~~text
+Image
+  |
+  v
+Create container configuration
+  |
+  v
+Prepare root filesystem and mounts
+  |
+  v
+Create namespaces and cgroups
+  |
+  v
+Apply security settings
+  |
+  v
+Start container's configured process
+  |
+  v
+Running -> Exited -> Removed
+~~~
+
+The configured ENTRYPOINT and CMD ultimately determine the main process that starts.
+
+---
+
+# 21. Image internals: layers, metadata, digests, and sharing
+
+This is one of the most important Docker topics for a developer.
+
+A Docker image is not one giant filesystem copy. It is a description of a filesystem assembled from immutable, reusable layers plus image configuration metadata.
+
+## 21.1 What is an image layer?
+
+A layer is a filesystem change set.
+
+It can contain:
+
+- New files.
+- Modified files.
+- Deletions represented using filesystem-layer whiteout entries.
+
+Example Dockerfile:
+
+~~~dockerfile
+FROM node:22-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm ci
+
+COPY . .
+
+CMD ["node", "app.js"]
+~~~
+
+Conceptually, the filesystem-related result is:
+
+~~~text
+Base image layers
+       |
+       v
+Application working directory
+       |
+       v
+Dependency files
+       |
+       v
+Installed node_modules
+       |
+       v
+Application source files
+~~~
+
+Important correction: not every Dockerfile instruction creates a filesystem layer.
+
+- FROM selects a base image.
+- COPY and ADD add filesystem content.
+- RUN may change the filesystem.
+- WORKDIR, ENV, LABEL, EXPOSE, CMD, and ENTRYPOINT primarily change image configuration metadata.
+- BuildKit may represent build operations and cache records differently internally.
+
+Think in terms of filesystem changes versus image configuration.
+
+## 21.2 Why are layers immutable?
+
+Once an image layer is created, it is treated as read-only.
+
+If a later build changes a file, Docker creates a new layer rather than modifying an older layer in place.
+
+Benefits:
+
+- Existing images remain stable.
+- Multiple images can share common layers.
+- Containers can be created without copying the full image.
+- Build caching can reuse unchanged results.
+- Image distribution can avoid transferring content that already exists at the destination.
+
+## 21.3 One image, multiple containers
+
+Suppose we run:
+
+~~~bash
+docker run -d --name api-1 task-manager-api:1.0
+docker run -d --name api-2 task-manager-api:1.0
+docker run -d --name api-3 task-manager-api:1.0
+~~~
+
+Docker does not make three complete independent copies of all read-only image layers.
+
+Conceptually:
+
+~~~text
+                Same read-only image
+                 /       |       \
+                v        v        v
+             api-1     api-2     api-3
+               |         |         |
+             RW layer  RW layer  RW layer
+~~~
+
+Each container gets its own writable layer / snapshot. The immutable image content is shared.
+
+## 21.4 Copy-on-write
+
+Assume the image contains:
+
+~~~text
+/app/config.json
+~~~
+
+When a container reads the file, it can read the existing lower image layer.
+
+When it modifies the file, the storage backend makes the required copy into the container's writable layer and applies the change there.
+
+This is called copy-on-write (CoW).
+
+The original image is not modified.
+
+With OverlayFS, the first modification of a lower-layer file can trigger a copy-up operation. The exact implementation depends on the storage backend.
+
+## 21.5 Deleting a file does not erase the old layer
+
+Suppose one layer adds a 100 MB file and a later layer deletes it.
+
+The later layer records the deletion, but the earlier immutable layer still contains the original file data.
+
+Therefore, the total image can still contain that 100 MB.
+
+Bad pattern:
+
+~~~dockerfile
+RUN apt-get update
+RUN apt-get install -y build-essential
+RUN apt-get remove -y build-essential
+~~~
+
+The removed packages may still occupy space in previous layers.
+
+Better: perform temporary installation and cleanup in the same filesystem-changing build instruction, or use a multi-stage build.
+
+~~~dockerfile
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential \
+    && make build \
+    && apt-get purge -y build-essential \
+    && rm -rf /var/lib/apt/lists/*
+~~~
+
+For production builds, multi-stage builds are often cleaner because build tools never enter the final runtime stage.
+
+## 21.6 Layer identity and content addressing
+
+Docker and OCI image systems use cryptographic digests to identify content.
+
+A digest looks like:
+
+~~~text
+sha256:9f86d081884c7d659a2feaa0c55ad015...
+~~~
+
+Content addressing means the identifier is derived from the content.
+
+If two images use identical layer content, they can refer to the same content object.
+
+This enables deduplication and integrity checking.
+
+Useful commands:
+
+~~~bash
+docker image history task-manager-api:1.0
+docker image inspect task-manager-api:1.0
+docker image inspect --format '{{json .RootFS.Layers}}' task-manager-api:1.0
+~~~
+
+The history command shows build history, not a perfect one-to-one map of every low-level stored object.
+
+## 21.7 Image ID vs layer digest vs manifest digest
+
+These identifiers are related but not interchangeable.
+
+| Identifier | What it identifies |
+|---|---|
+| Image ID | The image configuration object, identified by its digest |
+| Layer digest | A filesystem layer blob |
+| Manifest digest | A manifest describing a particular platform image |
+| Index digest | A multi-platform index that can point to multiple manifests |
+| Tag | A human-readable, mutable name pointing to a manifest or index |
+
+A tag can be moved to another image. A digest identifies exact content.
+
+For reproducible deployments, a digest is stronger than relying on a mutable tag.
+
+---
+
+# 22. Build cache: why Docker rebuilds or reuses a layer
+
+Image layers and build cache are connected, but they are not the same concept.
+
+- An image layer is part of the image filesystem.
+- A build-cache record allows a builder to reuse the result of a previous build operation.
+
+BuildKit's cache is based on build operations and their inputs, not merely a simplistic comparison of the final image.
+
+## 22.1 Example: why instruction order matters
+
+Bad Dockerfile:
+
+~~~dockerfile
+FROM node:22-alpine
+WORKDIR /app
+COPY . .
+RUN npm ci
+CMD ["node", "app.js"]
+~~~
+
+If app.js changes, the COPY step changes. The later npm ci step may need to run again.
+
+Better Dockerfile:
+
+~~~dockerfile
+FROM node:22-alpine
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY app.js ./
+
+CMD ["node", "app.js"]
+~~~
+
+Now a change to app.js does not invalidate the dependency installation step.
+
+## 22.2 Cache invalidation
+
+A build cache entry can be reused only when the operation and relevant inputs match.
+
+For COPY, the builder considers source-file checksums and relevant metadata.
+
+For RUN, the command and build operation inputs matter. Docker does not automatically know that an external package repository has changed since a previous cached RUN operation.
+
+Example:
+
+~~~dockerfile
+RUN apk add curl
+~~~
+
+A later build may reuse the cached result even if a newer curl package is available upstream.
+
+Use explicit package versions or intentionally refresh the relevant build step when required.
+
+## 22.3 Layer cache vs cache mount
+
+A cache mount is not a normal image layer.
+
+Example:
+
+~~~dockerfile
+# syntax=docker/dockerfile:1
+FROM node:22-alpine
+WORKDIR /app
+
+COPY package*.json ./
+
+RUN --mount=type=cache,target=/root/.npm npm ci
+
+COPY app.js ./
+~~~
+
+The npm cache can persist across builds without being included in the final image filesystem.
+
+This is useful when the install step must rerun but many downloaded packages can be reused.
+
+## 22.4 External build cache
+
+CI machines are often temporary. Their local cache disappears after the job.
+
+BuildKit can export cache to a registry or another cache backend so later CI runs can reuse it.
+
+Example:
+
+~~~bash
+docker buildx build \
+  --cache-from=type=registry,ref=username/task-api:buildcache \
+  --cache-to=type=registry,ref=username/task-api:buildcache,mode=max \
+  -t username/task-api:1.0 \
+  --push .
+~~~
+
+This is particularly useful for multi-stage builds and CI pipelines.
+
+## 22.5 Inspect cache behavior
+
+~~~bash
+docker build --progress=plain -t task-manager-api:1.0 .
+docker history task-manager-api:1.0
+docker builder du
+docker builder prune
+~~~
+
+Do not prune the build cache just because an image is old. Cache is a performance optimization; removing it can make future builds slower.
+
+---
+
+# 23. How pushing and pulling images really works
+
+This is the missing link between building locally and deploying on a server.
+
+A registry does not receive a running container. It receives image content and metadata.
+
+## 23.1 Push flow
+
+Suppose we build:
+
+~~~bash
+docker build -t username/task-manager-api:1.0 .
+docker login
+docker push username/task-manager-api:1.0
+~~~
+
+Conceptually, the push process is:
+
+1. Docker resolves the registry and repository name.
+2. It authenticates with the registry.
+3. It prepares the image manifest and referenced content.
+4. The registry is checked for blobs it already has.
+5. Missing layer blobs are uploaded.
+6. The image configuration blob is made available.
+7. The manifest is uploaded, connecting the config and layer descriptors.
+8. The tag is associated with the pushed manifest or index.
+
+The exact protocol includes registry API requests and blob upload operations.
+
+## 23.2 Why does Docker not upload every layer every time?
+
+Because image content is content-addressed.
+
+Suppose the base Node image and dependency layer already exist in the registry. A new build only changes the source-code layer.
+
+Docker can reuse existing content and upload only the missing blobs.
+
+~~~text
+Local image:
+  Base OS layer          [already in registry]
+  Node runtime layer     [already in registry]
+  Dependencies layer     [already in registry]
+  New source layer       [not in registry]
+
+Push:
+  Reuse existing content
+  Upload new source layer
+  Publish updated manifest
+~~~
+
+This is one of the biggest benefits of immutable, reusable layers.
+
+## 23.3 Pull flow
+
+On the production server:
+
+~~~bash
+docker pull username/task-manager-api:1.0
+~~~
+
+Conceptually:
+
+1. Contact the registry.
+2. Resolve the tag to a manifest or image index.
+3. Select the platform-specific manifest if an index is used.
+4. Download the configuration and missing layer blobs.
+5. Verify content using digests.
+6. Store and unpack the image content using the configured image store and snapshotter.
+7. Make the image available for container creation.
+
+If the server already has some identical layers, it does not need to download them again.
+
+## 23.4 Deploying is not the same as pushing
+
+Push:
+
+~~~text
+Developer machine -> Registry
+~~~
+
+Pull:
+
+~~~text
+Production machine <- Registry
+~~~
+
+Run:
+
+~~~text
+Production image -> Container process
+~~~
+
+The registry stores images. The target Docker Engine creates and runs containers from those images.
+
+## 23.5 Why image size matters
+
+Smaller images generally mean:
+
+- Faster uploads.
+- Faster downloads.
+- Less registry storage.
+- Faster deployment and rollback.
+- Less unnecessary software in the runtime environment.
+
+Use multi-stage builds, smaller trusted base images, .dockerignore, and layer-cache optimization.
+
+---
+
+# 24. Registries, manifests, tags, digests, and multi-platform images
+
+## 24.1 Registry and repository
+
+A registry is a service that stores and distributes container artifacts.
+
+Examples:
+
+- Docker Hub.
+- GitHub Container Registry.
+- Amazon Elastic Container Registry.
+- Google Artifact Registry.
+- Azure Container Registry.
+- Self-hosted OCI-compatible registries.
+
+A repository is a named collection of related images inside a registry.
+
+Example:
+
+~~~text
+docker.io/username/task-manager-api:1.0
+|        |        |                 |
+registry owner    repository       tag
+~~~
+
+## 24.2 Tag vs digest
+
+~~~bash
+docker pull nginx:latest
+docker pull nginx@sha256:REPLACE_WITH_REAL_DIGEST
+~~~
+
+A tag is a mutable pointer. A digest identifies exact content.
+
+If a publisher moves the latest tag, a later pull can retrieve different content.
+
+For production, use controlled version tags and preferably pin the exact digest in deployment definitions.
+
+## 24.3 OCI image structure
+
+The Open Container Initiative (OCI) defines interoperable formats for container images and runtime bundles.
+
+A simplified OCI image structure:
+
+~~~text
+Image index (optional)
+       |
+       +---- linux/amd64 manifest
+       |          |
+       |          +---- config descriptor
+       |          +---- filesystem layer descriptors
+       |
+       +---- linux/arm64 manifest
+                  |
+                  +---- config descriptor
+                  +---- filesystem layer descriptors
+~~~
+
+The manifest describes the image configuration and layer blobs. The index can reference different platform manifests.
+
+## 24.4 Multi-platform images
+
+A developer laptop may use ARM64 while a cloud server uses AMD64.
+
+Build for both:
+
+~~~bash
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -t username/task-manager-api:1.0 \
+  --push .
+~~~
+
+When pulling the tag, the client selects the matching platform image from the index.
+
+A multi-platform image is not one binary that runs everywhere. It is a collection of platform-specific image manifests under a shared index.
+
+## 24.5 Inspect platform support
+
+~~~bash
+docker buildx imagetools inspect username/task-manager-api:1.0
+docker image inspect username/task-manager-api:1.0
+~~~
+
+Be careful with native dependencies. A Node package containing native binaries may need to be built for each target architecture.
+
+---
+
+# 25. Storage internals: OverlayFS, snapshots, and volumes
+
+Docker storage has two separate concerns:
+
+1. Image/container filesystem storage.
+2. Application data persistence.
+
+Do not confuse them.
+
+## 25.1 Classic OverlayFS model
+
+On Linux, the classic overlay2 storage driver uses OverlayFS.
+
+Important terms:
+
+- lowerdir: read-only image layers.
+- upperdir: writable container layer.
+- workdir: internal working directory used by OverlayFS.
+- merged: unified filesystem view presented to the container.
+
+~~~text
+              Container process
+                     |
+                     v
+              Merged filesystem
+                     |
+          -------------------------
+          |                       |
+          v                       v
+     upperdir                 lowerdirs
+  writable container       read-only image
+       layer                    layers
+          |                       |
+          +-----------+-----------+
+                      |
+                  OverlayFS
+~~~
+
+The container sees one filesystem even though it is assembled from multiple layers.
+
+## 25.2 Important version distinction: storage drivers vs snapshotters
+
+Do not assume every modern Docker installation uses the old overlay2 storage-driver architecture.
+
+- Classic Docker storage drivers include overlay2.
+- Docker Engine 29.0 and later uses the containerd image store by default on fresh installations.
+- Docker Desktop uses the containerd image store by default.
+- The containerd image store uses snapshotters to manage image and container filesystem snapshots.
+
+The concepts of immutable layers and writable snapshots still apply, but the backend implementation differs.
+
+Check your environment:
+
+~~~bash
+docker info
+docker info --format '{{json .Driver}}'
+~~~
+
+The exact fields shown depend on the Docker Engine version and backend.
+
+## 25.3 Why databases should use volumes
+
+A database performs frequent writes.
+
+Writing database data into the container writable layer creates unnecessary coupling to the container lifecycle and can add filesystem overhead.
+
+Use a named volume:
+
+~~~yaml
+services:
+  db:
+    image: postgres:17
+    volumes:
+      - task-db-data:/var/lib/postgresql/data
+
+volumes:
+  task-db-data:
+~~~
+
+The volume is managed separately from the container and survives container replacement.
+
+## 25.4 Volume, bind mount, and tmpfs
+
+| Storage type | Location | Persists after container removal? | Typical use |
+|---|---|---|---|
+| Writable layer | Container storage | No | Temporary runtime changes |
+| Named volume | Docker-managed storage | Yes, until removed | Database data |
+| Bind mount | Host path | Yes, as host data | Source code and configuration |
+| tmpfs | Memory | No | Temporary sensitive or transient files |
+
+## 25.5 Volume lifecycle
+
+~~~bash
+docker volume create task-db-data
+docker volume inspect task-db-data
+docker volume ls
+docker volume rm task-db-data
+~~~
+
+A volume cannot normally be removed while it is in use by a container.
+
+## 25.6 Volume backup and recovery
+
+A volume is persistent, but it is not automatically a backup.
+
+For PostgreSQL, prefer database-aware backup tools such as pg_dump or pg_basebackup according to the recovery requirements.
+
+A generic file-level volume archive can be useful for suitable workloads, but copying live database files without understanding consistency can produce an unusable backup.
+
+Always test restoration.
+
+---
+
+# 26. Networking internals: bridge, veth, NAT, DNS, and ports
+
+When the API container talks to PostgreSQL, Docker networking makes the connection possible.
+
+## 26.1 Network namespace
+
+Each ordinary bridge-networked container gets its own network namespace.
+
+It has its own view of:
+
+- Network interfaces.
+- IP addresses.
+- Routing table.
+- Network sockets.
+- Port space.
+
+Two containers can both listen on port 3000 because they have separate network namespaces.
+
+## 26.2 veth pair and Linux bridge
+
+A veth pair behaves like a virtual Ethernet cable with two ends.
+
+One end is placed in the container's network namespace. The other end connects to a bridge on the host.
+
+~~~text
+Task API namespace                    Host network namespace
++------------------+                  +----------------------+
+| eth0             |<---- veth pair ->| veth interface       |
+| 172.20.0.2       |                  |          |           |
++------------------+                  |          v           |
+                                       |    docker bridge     |
+Task DB namespace                      |          |           |
++------------------+                  |          v           |
+| eth0             |<---- veth pair ->| veth interface       |
+| 172.20.0.3       |                  +----------------------+
++------------------+
+~~~
+
+Both containers can communicate through the bridge if firewall and network policies allow it.
+
+## 26.3 Bridge network
+
+Create a network:
+
+~~~bash
+docker network create task-network
+docker network inspect task-network
+~~~
+
+Run containers on it:
+
+~~~bash
+docker run -d --name task-db --network task-network postgres:17
+docker run -d --name task-api --network task-network task-manager-api:1.0
+~~~
+
+A user-defined bridge provides automatic DNS resolution between connected containers.
+
+The API can connect to hostname task-db.
+
+## 26.4 Why localhost is wrong between containers
+
+Inside the API container:
+
+~~~text
+localhost = API container's own network namespace
+~~~
+
+Inside the database container:
+
+~~~text
+localhost = database container's own network namespace
+~~~
+
+Therefore, API-to-database communication uses the database service/container name and its listening port.
+
+## 26.5 Docker embedded DNS
+
+On user-defined networks, Docker provides embedded DNS resolution.
+
+A container commonly uses 127.0.0.11 as its embedded DNS resolver.
+
+When the API looks up task-db, Docker resolves the service/container name to the appropriate network address.
+
+## 26.6 Port publishing and NAT
+
+Example:
+
+~~~bash
+docker run -d -p 8080:80 nginx
+~~~
+
+The browser connects to host port 8080. Docker configures networking rules to forward traffic to port 80 in the container.
+
+~~~text
+Browser
+   |
+   v
+Host IP:8080
+   |
+   v
+Docker port publishing / firewall rules
+   |
+   v
+Container IP:80
+   |
+   v
+Nginx
+~~~
+
+Port publishing is different from EXPOSE.
+
+- EXPOSE documents a port in image metadata.
+- -p publishes a container port through the host.
+- -P publishes exposed ports to dynamically assigned host ports.
+
+## 26.7 Network drivers
+
+| Driver | Main purpose |
+|---|---|
+| bridge | Communication between containers on one Docker host |
+| host | Share the host network namespace; no normal network isolation |
+| none | No normal network connectivity |
+| overlay | Connect workloads across Docker hosts, commonly with Swarm |
+| macvlan | Give containers their own MAC address on a physical network |
+| ipvlan | Connect containers through an IP-based interface model |
+
+Macvlan has platform limitations and is not supported in Docker Desktop for Windows or macOS.
+
+## 26.8 Network isolation as architecture
+
+For a production-style stack, use separate networks:
+
+~~~text
+                 Public network
+                       |
+                 Reverse proxy
+                       |
+                Application network
+                       |
+                    API
+                       |
+                 Database network
+                       |
+                   Database
+~~~
+
+Only publish the reverse proxy or API entry point as required. Keep the database unexposed to the public host network.
+
+---
+
+# 27. BuildKit internals and advanced build features
+
+BuildKit is the modern build backend used by Docker.
+
+It is more than a faster version of docker build.
+
+## 27.1 BuildKit architecture
+
+~~~mermaid
+flowchart TD
+    DF["Dockerfile"] --> FE["Dockerfile frontend"]
+    FE --> LLB["LLB build graph"]
+    LLB --> SOLVER["BuildKit solver"]
+    SOLVER --> CACHE["Build cache"]
+    SOLVER --> EXEC["Build execution workers"]
+    EXEC --> OUT["Image / OCI output"]
+    CACHE <--> EXT["External cache backend"]
+~~~
+
+## 27.2 LLB: Low-Level Build
+
+BuildKit converts a high-level build description into LLB, a lower-level build graph.
+
+The graph describes dependencies between build operations.
+
+This allows BuildKit to:
+
+- Execute independent steps concurrently.
+- Skip unused build stages.
+- Reuse cache based on operation inputs.
+- Transfer only changed build-context data where possible.
+- Export cache for reuse by another builder.
+
+## 27.3 Multi-stage builds
+
+A multi-stage build separates build dependencies from the final runtime image.
+
+~~~dockerfile
+FROM node:22-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM node:22-alpine AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY --from=build /app/dist ./dist
+USER node
+CMD ["node", "dist/app.js"]
+~~~
+
+The runtime stage receives only the required output. It does not inherit every file from the build stage.
+
+## 27.4 Build secrets
+
+Never copy a private token into an image layer.
+
+Use BuildKit secret mounts:
+
+~~~dockerfile
+# syntax=docker/dockerfile:1
+RUN --mount=type=secret,id=npmrc,target=/root/.npmrc npm ci
+~~~
+
+~~~bash
+docker build --secret id=npmrc,src=$HOME/.npmrc -t task-manager-api:1.0 .
+~~~
+
+The secret is mounted for the build instruction rather than stored as an ordinary image filesystem layer.
+
+## 27.5 Build arguments and environment variables
+
+- ARG is a build-time parameter.
+- ENV is image configuration that becomes available to the container process.
+
+Neither should be treated as a secure secret store.
+
+## 27.6 Buildx and Bake
+
+Buildx is an extended Docker build client.
+
+It supports:
+
+- Multiple target platforms.
+- Advanced cache import/export.
+- Multiple builders.
+- BuildKit features.
+- Build output to registries and other exporters.
+
+Docker Buildx Bake allows multiple build targets to be described and built together from a declarative file.
+
+## 27.7 Build attestations, provenance, and SBOM
+
+Modern image pipelines can produce additional metadata:
+
+- SBOM: Software Bill of Materials; lists software components in an artifact.
+- Provenance: records how an artifact was built and what inputs were used.
+- Attestations: cryptographically associated metadata about the image.
+
+These help answer: what is inside this image, where did it come from, and how was it built?
+
+They complement, but do not replace, vulnerability scanning and image signing.
+
+---
+
+# 28. Container security and isolation boundaries
+
+A container is isolated, but it is not automatically a complete security boundary.
+
+A container normally shares the host kernel. A kernel vulnerability or excessive privilege can affect the host.
+
+## 28.1 Main security layers
+
+~~~text
+Application
+    |
+Container user and filesystem permissions
+    |
+Linux capabilities and seccomp
+    |
+Namespaces and cgroups
+    |
+AppArmor / SELinux and kernel controls
+    |
+Host kernel
+    |
+Hardware / virtual machine
+~~~
+
+## 28.2 Linux capabilities
+
+Linux capabilities split traditional root privileges into smaller permissions.
+
+A process may need one capability without needing unrestricted root privileges.
+
+For example, a web server may need permission to bind a privileged port but should not receive every root capability.
+
+Drop capabilities that the application does not need.
+
+## 28.3 Seccomp
+
+Seccomp filters which system calls a process can make.
+
+Docker uses a default seccomp profile in supported configurations. It reduces the system-call surface available to a container.
+
+## 28.4 AppArmor and SELinux
+
+These are mandatory access-control systems.
+
+They can restrict what processes access even when ordinary Unix file permissions would allow it.
+
+Support and defaults vary by Linux distribution and Docker environment.
+
+## 28.5 Rootless Docker
+
+Rootless mode runs the Docker daemon and containers without a root-owned daemon.
+
+It uses user namespaces and subordinate UID/GID mappings to reduce the impact of a daemon compromise.
+
+Rootless mode has compatibility and feature limitations, so verify requirements before adopting it.
+
+## 28.6 Practical container hardening
+
+~~~bash
+docker run -d \
+  --name hardened-api \
+  --read-only \
+  --tmpfs /tmp \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --user 10001:10001 \
+  --memory=512m \
+  --cpus=1.0 \
+  task-manager-api:1.0
+~~~
+
+This is an illustrative hardening profile, not a command that every application can run unchanged. The application may need specific capabilities, writable paths, or a different user ID.
+
+## 28.7 Never mount the Docker socket casually
+
+The Docker socket gives access to the Docker Engine API.
+
+A process with broad access to the socket can often create privileged containers or mount host paths. This can effectively grant host-level control.
+
+Do not mount /var/run/docker.sock into an application container unless the use case and trust boundary are understood.
+
+---
+
+# 29. Docker daemon configuration, contexts, and remote engines
+
+## 29.1 Docker daemon configuration
+
+On a typical Linux Engine installation, daemon configuration can be stored in:
+
+~~~text
+/etc/docker/daemon.json
+~~~
+
+Example:
+
+~~~json
+{
+  "log-driver": "local",
+  "live-restore": true
+}
+~~~
+
+The supported settings depend on Engine version and platform. Validate configuration and restart/reload the daemon according to the relevant setting.
+
+Docker Desktop has its own settings interface and managed environment; do not assume Linux host paths apply directly to it.
+
+## 29.2 Docker contexts
+
+A context tells the Docker CLI which Docker Engine endpoint to use.
+
+~~~bash
+docker context ls
+docker context show
+docker context inspect default
+docker context use default
+~~~
+
+A context can target:
+
+- Local Docker Desktop.
+- A local Linux Engine.
+- A remote Docker Engine over a secure connection.
+- Other configured endpoints.
+
+Always check the active context before deleting resources or deploying.
+
+## 29.3 Remote Docker Engine
+
+The CLI and daemon do not need to run on the same machine.
+
+~~~text
+Developer laptop
+  Docker CLI
+      |
+      | Secure Docker API connection
+      v
+Remote server
+  dockerd
+      |
+      v
+  Containers
+~~~
+
+Do not expose an unauthenticated Docker TCP API to the public internet. Use secure transport and tightly controlled access.
+
+## 29.4 Live restore and daemon lifecycle
+
+The daemon and container process lifecycle are related but not identical.
+
+Docker's live-restore option can allow containers to continue running during certain daemon outages or restarts, depending on configuration and supported conditions.
+
+It does not mean containers survive a host reboot without an appropriate restart policy and service management.
+
+---
+
+# 30. Compose, Swarm, Kubernetes, and orchestration
+
+These tools solve different levels of the deployment problem.
+
+## 30.1 Docker Compose
+
+Compose describes a multi-container application on a Docker Engine.
+
+It is useful for:
+
+- Local development.
+- Integration testing.
+- Single-host deployments.
+- Reproducible application environments.
+
+Compose is not a full multi-node scheduler.
+
+## 30.2 Docker Swarm
+
+Swarm is Docker's native clustering and orchestration mode.
+
+It can manage:
+
+- Multiple Docker nodes.
+- Replicated services.
+- Desired service state.
+- Service updates and rollback.
+- Overlay networks.
+- Service discovery and load balancing.
+
+A Swarm service describes the desired number and configuration of task replicas. Swarm tries to maintain that desired state.
+
+Example:
+
+~~~bash
+docker swarm init
+docker service create --name task-api --replicas 3 -p 3000:3000 username/task-manager-api:1.0
+docker service ls
+docker service ps task-api
+docker service scale task-api=5
+~~~
+
+This requires a Swarm manager node and an appropriate cluster setup. Do not run it as if it were just another local Compose command.
+
+## 30.3 Kubernetes
+
+Kubernetes is a separate container orchestration platform.
+
+It provides:
+
+- Scheduling across nodes.
+- Deployments and ReplicaSets.
+- Services and service discovery.
+- ConfigMaps and Secrets.
+- Persistent volumes and claims.
+- Health probes.
+- Autoscaling.
+- Rollout and rollback controls.
+
+Kubernetes does not require Docker Engine as its container runtime. It commonly uses containerd or CRI-O through the Container Runtime Interface.
+
+## 30.4 Comparison
+
+| Capability | Compose | Swarm | Kubernetes |
+|---|---|---|---|
+| Main scope | Multi-container app | Docker cluster | General cluster orchestration |
+| Multi-node scheduling | No | Yes | Yes |
+| Desired replica count | Limited/manual | Yes | Yes |
+| Service discovery | Yes, project network | Yes | Yes |
+| Rolling deployments | Limited | Yes | Yes |
+| Ecosystem | Simple and focused | Docker-native | Large ecosystem |
+| Typical use | Local development and single host | Simpler Docker cluster | Production platforms and complex workloads |
+
+Do not learn Kubernetes as a replacement for understanding containers. Kubernetes builds on the same image, runtime, networking, and storage fundamentals.
+
+---
+
+# 31. Production lifecycle: CI/CD, observability, and operations
+
+A developer's job does not end when an image builds.
+
+A production image needs a controlled path from source code to deployment.
+
+## 31.1 Typical delivery pipeline
+
+~~~mermaid
+flowchart TD
+    A["Git commit / pull request"] --> B["CI tests and lint"]
+    B --> C["BuildKit image build"]
+    C --> D["Image scan and SBOM"]
+    D --> E["Tag and sign image"]
+    E --> F["Push to registry"]
+    F --> G["Deploy by immutable digest"]
+    G --> H["Health checks and smoke tests"]
+    H --> I["Monitor and roll back if required"]
+~~~
+
+## 31.2 Build once, promote the same artifact
+
+Avoid rebuilding a different image for every environment if the goal is to deploy the exact tested artifact.
+
+A common pattern:
+
+1. Build image from a commit.
+2. Test that image.
+3. Scan and attest it.
+4. Push it to a registry.
+5. Promote the same image digest from staging to production.
+6. Roll back to a previously known digest if required.
+
+Configuration changes by environment; the application artifact remains consistent.
+
+## 31.3 Logging
+
+Containers commonly send application logs to stdout and stderr.
+
+Docker logging drivers collect or route these logs.
+
+Commands:
+
+~~~bash
+docker logs task-api
+docker logs --tail=100 -f task-api
+docker inspect --format '{{.HostConfig.LogConfig.Type}}' task-api
+~~~
+
+In production, configure log retention, rotation, collection, and centralized search.
+
+## 31.4 Metrics and health
+
+Monitor:
+
+- CPU and memory.
+- Container restarts and exit codes.
+- Request latency and error rate.
+- Database connections and query latency.
+- Disk and volume usage.
+- Network traffic.
+- Deployment health.
+
+A process being alive does not prove the application is ready to serve traffic.
+
+Use health checks and application-level telemetry.
+
+## 31.5 Restart policies
+
+~~~bash
+docker run -d --restart unless-stopped nginx
+~~~
+
+Common policies:
+
+- no
+- on-failure
+- always
+- unless-stopped
+
+Restart policies are not a replacement for a proper supervisor, orchestration platform, or application-level recovery strategy.
+
+## 31.6 Rollback
+
+A simple rollback strategy is to retain known-good image versions or digests and redeploy the previous one.
+
+Never assume that rolling back an application image also rolls back database schema changes. Database migrations need their own compatibility and recovery plan.
+
+---
+
+# 32. Docker internals lab: inspect the Task Manager stack
+
+The goal of this lab is to connect the theory to real Docker output.
+
+## 32.1 Inspect Engine components
+
+~~~bash
+docker version
+docker info
+docker context ls
+docker context show
+~~~
+
+Observe:
+
+- Client version.
+- Server version.
+- Operating system and architecture.
+- Container runtime.
+- Storage backend / driver.
+- Available resources.
+- Active context.
+
+## 32.2 Inspect image layers
+
+~~~bash
+docker image history task-manager-api:1.0
+docker image inspect task-manager-api:1.0
+docker image inspect --format '{{json .RootFS.Layers}}' task-manager-api:1.0
+~~~
+
+Questions:
+
+1. Which layers came from the base image?
+2. Which operation added application dependencies?
+3. Which operations only changed image metadata?
+4. Which layer is likely to change when app.js changes?
+
+## 32.3 Compare two containers from one image
+
+~~~bash
+docker run -d --name api-a task-manager-api:1.0
+docker run -d --name api-b task-manager-api:1.0
+docker ps --size
+docker diff api-a
+docker diff api-b
+~~~
+
+Create a file in one container:
+
+~~~bash
+docker exec api-a sh -c "echo hello > /tmp/example.txt"
+docker diff api-a
+docker diff api-b
+~~~
+
+Observe that the containers have separate writable state.
+
+Remove them:
+
+~~~bash
+docker rm -f api-a api-b
+~~~
+
+## 32.4 Inspect networks
+
+~~~bash
+docker network ls
+docker network inspect task-network
+docker inspect task-api
+~~~
+
+Find the container's IP address and attached network.
+
+## 32.5 Inspect volumes
+
+~~~bash
+docker volume ls
+docker volume inspect task-db-data
+~~~
+
+Check that the database mount is attached to the expected path.
+
+## 32.6 Inspect process and resource behavior
+
+~~~bash
+docker top task-api
+docker stats task-api
+docker inspect task-api
+~~~
+
+Compare the process running inside the container with the host process view. On Docker Desktop, remember that Linux containers run inside the managed Linux environment.
+
+## 32.7 Watch a push
+
+~~~bash
+docker image inspect username/task-manager-api:1.0
+docker push username/task-manager-api:1.0
+~~~
+
+Observe which layers are reported as already existing and which are pushed.
+
+Change only app.js, rebuild, and push a new tag. Compare the output.
+
+---
+
+# 33. Architecture decision guide and final mental model
+
+## 33.1 Which Docker capability solves which problem?
+
+| Problem | Docker capability |
+|---|---|
+| Same runtime on every developer machine | Images |
+| Repeatable application packaging | Dockerfile |
+| Fast rebuilds | BuildKit cache |
+| Avoid downloading common layers again | Layer sharing and content addressing |
+| Run multiple isolated application instances | Containers |
+| Preserve database files | Volumes |
+| Share source code during development | Bind mounts |
+| Connect API and database | Networks and embedded DNS |
+| Manage a multi-container application | Docker Compose |
+| Publish an application artifact | Registry |
+| Limit CPU and memory | Cgroups / resource constraints |
+| Restrict process visibility | Namespaces |
+| Reduce runtime privileges | Capabilities, seccomp, user mapping |
+| Build for ARM and AMD64 | Buildx / multi-platform images |
+| Run services across multiple Docker hosts | Swarm or another orchestrator |
+
+## 33.2 The full Docker architecture
+
+~~~mermaid
+flowchart TB
+    SRC["Application source + Dockerfile"] --> BK["BuildKit"]
+    BK --> CACHE["Build cache / LLB"]
+    BK --> IMG["OCI image: config + layers"]
+    IMG <--> REG["Container registry"]
+    REG --> PULL["Pull image on target host"]
+    PULL --> STORE["Image store / snapshotter"]
+    CLI["Docker CLI / Compose"] --> API["Docker Engine API"]
+    API --> D["dockerd"]
+    D --> STORE
+    D --> NET["Networks / DNS / port publishing"]
+    D --> VOL["Volumes / mounts"]
+    D --> CT["containerd"]
+    CT --> SHIM["containerd shim"]
+    SHIM --> R["runc / OCI runtime"]
+    R --> K["Linux kernel"]
+    K --> NS["Namespaces"]
+    K --> CG["Cgroups"]
+    K --> FS["Filesystem / mounts"]
+    K --> PROC["Application process"]
+    NET --> PROC
+    VOL --> PROC
+~~~
+
+## 33.3 Remember the responsibility boundaries
+
+- Dockerfile: describes how to build an image.
+- BuildKit: executes and caches build operations.
+- Image: immutable application filesystem and configuration.
+- Registry: distributes image content.
+- Docker CLI: sends requests.
+- dockerd: manages Docker Engine resources.
+- containerd: manages image and container lifecycle internals.
+- runc: creates the isolated process using the OCI runtime model.
+- Linux kernel: enforces isolation, resource controls, filesystem and networking.
+- Compose: defines a multi-container application.
+- Swarm / Kubernetes: orchestrate workloads across machines.
+
+## 33.4 Final mental model
+
+Docker is not just a command that runs code.
+
+It is a complete workflow and set of components for:
+
+1. Building reproducible artifacts.
+2. Packaging them as reusable images.
+3. Distributing images through registries.
+4. Starting isolated processes from those images.
+5. Connecting processes through networks.
+6. Persisting application data independently.
+7. Controlling resource usage and security.
+8. Observing, updating, and operating workloads.
+
+If you understand the boundaries between these components, Docker stops feeling like a collection of commands and starts making architectural sense.
+
+---
+
+# 34. Official references
+
+Use these official references when going deeper or checking version-specific behavior.
+
+## Docker architecture and runtime
+
+- [Docker Engine overview](https://docs.docker.com/engine/)
+- [Docker daemon reference](https://docs.docker.com/reference/cli/dockerd/)
+- [Docker Engine security](https://docs.docker.com/engine/security/)
+- [Alternative container runtimes](https://docs.docker.com/engine/daemon/alternative-runtimes/)
+- [OCI Runtime Specification](https://github.com/opencontainers/runtime-spec)
+
+## Images, layers, and builds
+
+- [Docker image layers and storage drivers](https://docs.docker.com/engine/storage/drivers/)
+- [OverlayFS storage driver](https://docs.docker.com/engine/storage/drivers/overlayfs-driver/)
+- [Containerd image store](https://docs.docker.com/engine/storage/containerd/)
+- [How image layers and build cache work](https://docs.docker.com/learn/content/how-image-layers-and-the-build-cache-work/)
+- [BuildKit](https://docs.docker.com/build/buildkit/)
+- [Build cache invalidation](https://docs.docker.com/build/cache/invalidation/)
+- [Build cache optimization](https://docs.docker.com/build/cache/optimize/)
+- [OCI Image Specification](https://github.com/opencontainers/image-spec)
+
+## Storage and networking
+
+- [Docker storage overview](https://docs.docker.com/engine/storage/)
+- [Volumes](https://docs.docker.com/engine/storage/volumes/)
+- [Bind mounts](https://docs.docker.com/engine/storage/bind-mounts/)
+- [Networking overview](https://docs.docker.com/engine/network/)
+- [Network drivers](https://docs.docker.com/engine/network/drivers/)
+- [Bridge networking](https://docs.docker.com/engine/network/drivers/bridge/)
+- [Overlay networking](https://docs.docker.com/engine/network/drivers/overlay/)
+
+## Security and operations
+
+- [Rootless mode](https://docs.docker.com/engine/security/rootless/)
+- [Resource constraints](https://docs.docker.com/engine/containers/resource_constraints/)
+- [Docker Desktop documentation](https://docs.docker.com/desktop/)
+- [Docker Compose documentation](https://docs.docker.com/compose/)
+- [Docker Swarm mode](https://docs.docker.com/engine/swarm/)
+
+**Version note:** Docker's storage and runtime internals evolve. In particular, distinguish classic storage drivers such as overlay2 from the containerd image store and snapshotters. Use docker info and the official documentation for the exact version installed on your machine.
