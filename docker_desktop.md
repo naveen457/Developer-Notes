@@ -1,4 +1,4 @@
-# Docker & Docker Desktop Notes
+# Docker Notes
 
 ### A practical guide from running one application to production-ready containers
 
