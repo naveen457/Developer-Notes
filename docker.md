@@ -1,4 +1,4 @@
-# Docker & Docker Desktop Notes
+# Docker Notes
 
 ### A connected developer guide: from the first container to production architecture
 
